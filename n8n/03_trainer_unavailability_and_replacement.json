@@ -1,0 +1,109 @@
+{
+  "name": "03 - Trainer Leave, Ranked Replacement Selection & Dual Confirmation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "trainer-leave",
+        "responseMode": "onReceived"
+      },
+      "id": "webhook-trainer-leave",
+      "name": "Trainer Leave Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO trainer_leaves (trainer_id, leave_type, unavailable_from, unavailable_until, reason) VALUES ($1, $2, $3, $4, $5) RETURNING *;"
+      },
+      "id": "pg-insert-leave",
+      "name": "Record Trainer Leave",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT session_id, batch_id, session_date, start_at, end_at FROM class_sessions WHERE trainer_id = $1 AND status IN ('SCHEDULED', 'CONFIRMED') AND scheduled_range && tstzrange($2, $3, '[)');"
+      },
+      "id": "pg-find-affected",
+      "name": "Find Affected Sessions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.ENGINE_BASE_URL }}/api/v1/replacements/{{ $json.session_id }}/rank"
+      },
+      "id": "http-rank-replacements",
+      "name": "Rank Qualified Replacement Trainers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 300]
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $env.OPS_ALERT_WHATSAPP_NUMBER }}",
+        "message": "=Trainer Leave Alert: Session {{ $json.session_id }} affected.\nTop Ranked Replacement: {{ $json[0]?.trainer_name || 'NONE AVAILABLE' }} (Score {{ $json[0]?.score }}).\nApprove contacting replacement trainer?"
+      },
+      "id": "wa-ops-approve-replacement",
+      "name": "Human Ops Approval Gate",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1200, 300]
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $json.candidate_trainer_phone }}",
+        "message": "Can you cover replacement chess class at {{ $json.location_name }} on {{ $json.proposed_date }} {{ $json.proposed_start }}? Reply YES or NO."
+      },
+      "id": "wa-trainer-confirm",
+      "name": "Obtain Replacement Trainer Confirmation",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $json.parent_phone }}",
+        "message": "Your regular trainer is unavailable for the scheduled class. We can arrange another qualified trainer for this session. Please confirm whether you are comfortable with this arrangement (Reply COMFORTABLE or RESCHEDULE)."
+      },
+      "id": "wa-parent-confirm",
+      "name": "Obtain Parent Replacement Confirmation",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1720, 300]
+    }
+  ],
+  "connections": {
+    "Trainer Leave Webhook": {
+      "main": [[{ "node": "Record Trainer Leave", "type": "main", "index": 0 }]]
+    },
+    "Record Trainer Leave": {
+      "main": [[{ "node": "Find Affected Sessions", "type": "main", "index": 0 }]]
+    },
+    "Find Affected Sessions": {
+      "main": [[{ "node": "Rank Qualified Replacement Trainers", "type": "main", "index": 0 }]]
+    },
+    "Rank Qualified Replacement Trainers": {
+      "main": [[{ "node": "Human Ops Approval Gate", "type": "main", "index": 0 }]]
+    },
+    "Human Ops Approval Gate": {
+      "main": [[{ "node": "Obtain Replacement Trainer Confirmation", "type": "main", "index": 0 }]]
+    },
+    "Obtain Replacement Trainer Confirmation": {
+      "main": [[{ "node": "Obtain Parent Replacement Confirmation", "type": "main", "index": 0 }]]
+    }
+  }
+}

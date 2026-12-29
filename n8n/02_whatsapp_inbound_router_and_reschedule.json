@@ -1,0 +1,172 @@
+{
+  "name": "02 - WhatsApp Inbound Router, AI Intent Gate & Centralized Rescheduling",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": ["messages"]
+      },
+      "id": "wa-webhook-trigger",
+      "name": "WhatsApp Business Cloud Trigger",
+      "type": "n8n-nodes-base.whatsAppTrigger",
+      "typeVersion": 1,
+      "position": [200, 320]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.statuses !== undefined }}",
+                    "rightValue": true,
+                    "operator": { "type": "boolean", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Delivery Status Webhook"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.messages !== undefined }}",
+                    "rightValue": true,
+                    "operator": { "type": "boolean", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Inbound User Message"
+            }
+          ]
+        }
+      },
+      "id": "switch-event-type",
+      "name": "Route Delivery Status vs Message",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [440, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE whatsapp_logs SET delivery_status = UPPER($1), billable = $2, delivered_at = CASE WHEN $1 = 'delivered' THEN NOW() ELSE delivered_at END WHERE wamid = $3;"
+      },
+      "id": "pg-update-wamid",
+      "name": "Update Delivery & PMP Billing Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 160]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ENGINE_BASE_URL }}/api/v1/nlu/parse-whatsapp",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"message_text\": \"{{ $json.messages[0].text.body }}\",\n  \"reference_date\": \"{{ $now.toISODate() }}\"\n}"
+      },
+      "id": "http-gemini-nlu",
+      "name": "Gemini Decision + Intent Parser",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 440]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.requires_human_review }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-ambiguous",
+      "name": "Ambiguous or Policy Exception?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 440]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO approvals (entity_type, entity_id, approver_role, approver_contact, summary_prompt, due_at) VALUES ('AMBIGUOUS_MESSAGE', gen_random_uuid(), 'OPS_HUMAN', $1, $2, NOW() + INTERVAL '1 hour');"
+      },
+      "id": "pg-escalate-human",
+      "name": "Escalate to Ops Pending Queue",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1200, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ENGINE_BASE_URL }}/api/v1/schedule/propose",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"student_id\": \"{{ $json.student_id }}\",\n  \"origin_session_id\": \"{{ $json.origin_session_id }}\",\n  \"target_date\": \"{{ $json.requested_date_iso }}\",\n  \"requested_start_time\": \"{{ $json.requested_time_24h }}\",\n  \"change_scope\": \"{{ $json.change_scope }}\"\n}"
+      },
+      "id": "http-propose-slots",
+      "name": "Call Centralized Scheduling Engine",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 560]
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $json.parent_phone }}",
+        "message": "=Here are the best verified slots for your child's chess class:\n{{ $json.options.map(o => `${o.option_rank}. ${o.proposed_date} ${o.proposed_start} with ${o.trainer_name}`).join('\\n') }}\nReply with the option number to confirm."
+      },
+      "id": "wa-send-and-wait",
+      "name": "Send Options & Wait for Parent Selection",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1460, 560]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ENGINE_BASE_URL }}/api/v1/schedule/confirm"
+      },
+      "id": "http-atomic-confirm",
+      "name": "Final Revalidate & Confirm Slot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 560]
+    }
+  ],
+  "connections": {
+    "WhatsApp Business Cloud Trigger": {
+      "main": [[{ "node": "Route Delivery Status vs Message", "type": "main", "index": 0 }]]
+    },
+    "Route Delivery Status vs Message": {
+      "main": [
+        [{ "node": "Update Delivery & PMP Billing Status", "type": "main", "index": 0 }],
+        [{ "node": "Gemini Decision + Intent Parser", "type": "main", "index": 0 }]
+      ]
+    },
+    "Gemini Decision + Intent Parser": {
+      "main": [[{ "node": "Ambiguous or Policy Exception?", "type": "main", "index": 0 }]]
+    },
+    "Ambiguous or Policy Exception?": {
+      "main": [
+        [{ "node": "Escalate to Ops Pending Queue", "type": "main", "index": 0 }],
+        [{ "node": "Call Centralized Scheduling Engine", "type": "main", "index": 0 }]
+      ]
+    },
+    "Call Centralized Scheduling Engine": {
+      "main": [[{ "node": "Send Options & Wait for Parent Selection", "type": "main", "index": 0 }]]
+    },
+    "Send Options & Wait for Parent Selection": {
+      "main": [[{ "node": "Final Revalidate & Confirm Slot", "type": "main", "index": 0 }]]
+    }
+  }
+}

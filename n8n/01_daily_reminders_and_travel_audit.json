@@ -1,0 +1,145 @@
+{
+  "name": "01 - Daily Class Scheduling, Travel Audit & WhatsApp Reminders",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-7am",
+      "name": "7:00 AM Daily Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT cs.session_id, cs.version, cs.start_at, cs.end_at, cs.is_online, b.batch_code, b.batch_format, t.trainer_id, t.full_name AS trainer_name, t.whatsapp_phone AS trainer_phone, l.location_name, l.google_maps_url, s.student_id, s.full_name AS student_name, p.primary_whatsapp AS parent_phone, p.whatsapp_opt_in FROM class_sessions cs JOIN batches b ON b.batch_id = cs.batch_id JOIN trainers t ON t.trainer_id = cs.trainer_id JOIN locations l ON l.location_id = cs.location_id JOIN batch_enrollments be ON be.batch_id = b.batch_id AND be.is_active = TRUE JOIN students s ON s.student_id = be.student_id AND s.enrollment_status = 'ACTIVE' JOIN parents p ON p.parent_id = s.parent_id WHERE cs.session_date = CURRENT_DATE AND cs.status IN ('SCHEDULED', 'CONFIRMED') AND b.is_active = TRUE AND NOT EXISTS (SELECT 1 FROM student_vacations sv WHERE sv.student_id = s.student_id AND CURRENT_DATE BETWEEN sv.vacation_start AND sv.vacation_end) AND NOT EXISTS (SELECT 1 FROM trainer_leaves tl WHERE tl.trainer_id = t.trainer_id AND cs.scheduled_range && tl.unavailable_range) ORDER BY t.trainer_id, cs.start_at;"
+      },
+      "id": "pg-fetch-today",
+      "name": "Fetch Eligible Confirmed Sessions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.ENGINE_BASE_URL }}/api/v1/travel/validate-day/{{ $json.trainer_id }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "check_date",
+              "value": "={{ $now.toISODate() }}"
+            }
+          ]
+        }
+      },
+      "id": "http-travel-check",
+      "name": "Validate Trainer Route Feasibility",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.conflicts_count }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ]
+        }
+      },
+      "id": "if-travel-conflict",
+      "name": "Any Travel Conflict?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 180]
+    },
+    {
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $env.OPS_ALERT_WHATSAPP_NUMBER }}",
+        "template": "ops_urgent_escalation_v1"
+      },
+      "id": "wa-ops-alert",
+      "name": "Alert Ops on Infeasible Travel",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1180, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group rows by trainer_id for Trainer Digest & deduplicate Parent Reminders by session_id:student_id:version\nconst items = $input.all().map(i => i.json);\nconst parentMessages = [];\nconst seenParentKeys = new Set();\nfor (const row of items) {\n  if (!row.whatsapp_opt_in) continue;\n  const dedupKey = `REMINDER:PARENT:${row.session_id}:${row.student_id}:v${row.version}`;\n  if (!seenParentKeys.has(dedupKey)) {\n    seenParentKeys.add(dedupKey);\n    parentMessages.push({ json: { ...row, dedup_key: dedupKey } });\n  }\n}\nreturn parentMessages;"
+      },
+      "id": "code-dedup-reminders",
+      "name": "Build Versioned Dedup Keys",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 420]
+    },
+    {
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $json.parent_phone }}",
+        "template": "daily_student_reminder_v1"
+      },
+      "id": "wa-send-parent-reminder",
+      "name": "Send Parent WhatsApp Reminder",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [960, 420],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO whatsapp_logs (wamid, direction, recipient_or_sender_phone, recipient_role, related_session_id, related_session_version, dedup_key, message_category, template_name, message_body, delivery_status) VALUES ($1, 'OUTBOUND', $2, 'PARENT', $3, $4, $5, 'UTILITY', 'daily_student_reminder_v1', $6, 'SENT') ON CONFLICT (dedup_key) DO NOTHING;"
+      },
+      "id": "pg-log-wa-sent",
+      "name": "Record Sent Status in whatsapp_logs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1220, 420]
+    }
+  ],
+  "connections": {
+    "7:00 AM Daily Trigger": {
+      "main": [[{ "node": "Fetch Eligible Confirmed Sessions", "type": "main", "index": 0 }]]
+    },
+    "Fetch Eligible Confirmed Sessions": {
+      "main": [
+        [
+          { "node": "Validate Trainer Route Feasibility", "type": "main", "index": 0 },
+          { "node": "Build Versioned Dedup Keys", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Validate Trainer Route Feasibility": {
+      "main": [[{ "node": "Any Travel Conflict?", "type": "main", "index": 0 }]]
+    },
+    "Any Travel Conflict?": {
+      "main": [[{ "node": "Alert Ops on Infeasible Travel", "type": "main", "index": 0 }], []]
+    },
+    "Build Versioned Dedup Keys": {
+      "main": [[{ "node": "Send Parent WhatsApp Reminder", "type": "main", "index": 0 }]]
+    },
+    "Send Parent WhatsApp Reminder": {
+      "main": [[{ "node": "Record Sent Status in whatsapp_logs", "type": "main", "index": 0 }]]
+    }
+  }
+}

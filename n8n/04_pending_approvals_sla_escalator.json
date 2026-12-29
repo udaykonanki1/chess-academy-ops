@@ -1,0 +1,82 @@
+{
+  "name": "04 - Pending Confirmations Watchdog, Cooldown Nudger & SLA Escalator",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
+      "id": "cron-15m",
+      "name": "Every 15 Minutes SLA Check",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM approvals WHERE status = 'PENDING' AND (due_at <= NOW() OR (nudge_count < max_nudges AND (last_nudged_at IS NULL OR last_nudged_at <= NOW() - INTERVAL '2 hours')));"
+      },
+      "id": "pg-query-overdue",
+      "name": "Fetch Overdue or Nudge-Eligible Items",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.nudge_count >= $json.max_nudges || new Date($json.due_at) <= new Date() }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-sla-breached",
+      "name": "SLA Breached or Max Nudges Reached?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE approvals SET status = 'ESCALATED', resolution_notes = 'SLA expired without confirmation; escalated to Operations Associate.' WHERE approval_id = $1;"
+      },
+      "id": "pg-mark-escalated",
+      "name": "Escalate to Operations Dashboard",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [980, 180]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE approvals SET nudge_count = nudge_count + 1, last_nudged_at = NOW() WHERE approval_id = $1;"
+      },
+      "id": "pg-bump-nudge",
+      "name": "Record Polite Nudge (Respects Cooldown)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [980, 420]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes SLA Check": {
+      "main": [[{ "node": "Fetch Overdue or Nudge-Eligible Items", "type": "main", "index": 0 }]]
+    },
+    "Fetch Overdue or Nudge-Eligible Items": {
+      "main": [[{ "node": "SLA Breached or Max Nudges Reached?", "type": "main", "index": 0 }]]
+    },
+    "SLA Breached or Max Nudges Reached?": {
+      "main": [
+        [{ "node": "Escalate to Operations Dashboard", "type": "main", "index": 0 }],
+        [{ "node": "Record Polite Nudge (Respects Cooldown)", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}
